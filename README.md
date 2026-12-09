@@ -53,6 +53,25 @@ does not use `export` statements. Missing files and invalid assignment lines
 are skipped. Edit this file directly for machine-specific values; `myconfig` does
 not embed it in the generated `~/.zshrc` or synchronize it into the repository.
 
+## agy wrapper
+
+`zsh-plugin/agy.zsh` is loaded automatically by the shared Zsh startup block.
+For an already open shell, load it once:
+
+```zsh
+source ~/.config/zsh-plugin/agy.zsh
+agy --help
+```
+
+Before invoking the real `agy` executable, the `agy` wrapper parses a readable
+`~/.gemini/.env` file using the same data-only `KEY=value` rules as
+`~/.config/.env` (literal values, no Shell execution or variable expansion,
+missing files and invalid lines skipped). Loaded variables are exported only to
+the `agy` child process and do not leak into the calling shell. All arguments,
+working directory, and exit status are forwarded unchanged.
+
+Run the isolated wrapper checks with `python3 zsh-plugin/tests/test_agy.py`.
+
 ## Orb agy
 
 `zsh-plugin/myagy.zsh` is loaded automatically by the shared Zsh startup block.
@@ -78,45 +97,58 @@ Exiting the remote command returns to the unchanged local directory.
 
 ## Codex accounts
 
-`zsh-plugin/mycodex.zsh` is loaded by the shared Zsh startup block. It stores
-account files only in `~/.config/codex/` and switches `CODEX_HOME/auth.json`
-(`~/.codex/auth.json` by default) to a symlink to the selected file:
+`zsh-plugin/mycodex.zsh` is loaded by the shared Zsh startup block. Each account
+owns one ordinary credential file at `~/.config/codex/<account>/auth.json`.
+The original `CODEX_HOME/auth.json` (`~/.codex/auth.json` by default) is only a
+symlink selecting the default account.
 
 ```zsh
-mycodex info             # Show accounts and runtime directory links
-mycodex set marlinl      # Select an existing ~/.config/codex/marlinl.auth.json
-mycodex new aab          # Select a new account path for the next login
-mycodex delete aab       # Delete the named account file
-mycodex codex -auth marlinl # Run an independent CLI in this terminal as this account
-mycodex codex resume <id> -auth marlinl # Resume a session with this account
-mycodex --help           # Show all commands and their behavior
+mycodex info                # Show the default auth file path and account CLI home paths
+mycodex new aab             # Create an account home and run native Codex login
+mycodex codex -auth aab     # Run this account without changing the default
+mycodex codex login -auth aab # Log in again, including after logout or failed login
+mycodex set aab             # Select this account for the original Codex home
+mycodex delete aab          # Delete its credentials; keep its directory and records
+mycodex --help
 ```
 
-`info` lists accounts in `~/.config/codex/` and the actual entries in each
-account's runtime directory: symlink targets, missing targets, and local files
-or directories. Accounts without a runtime directory are marked as uninitialized.
-It also shows the shared home used for launches and the `CODEX_SQLITE_HOME`
-directory, with a reminder that `sqlite_home` configuration takes precedence.
-The command reads paths and links without opening credential files or creating
-runtime directories.
+`info` shows the full path of the default authorization file after resolving
+the original Codex home's `auth.json` link, followed by each account's CLI
+`CODEX_HOME`. It omits the authorization root, the redundant original home path,
+and a separate default account name. Missing or abnormal auth files are marked.
+Credentials are not opened and their login validity is not checked. The command
+does not list runtime contents or write files.
 
-Sign in to Codex after `new`; the login creates the account file through the
-symlink. Switching accounts or deleting the active account stops matching
-`codex app-server` processes owned by the current user; a Codex client starts
-a new one when needed. Restart a separately launched app-server yourself. If an
-existing `auth.json` is a regular file or points outside the account directory,
-the command asks before moving that entry to a timestamped backup. On first
-selection, `set` moves a same-named `CODEX_HOME/*.auth.json` file into
-`~/.config/codex/` with mode `600` if the target file does not exist. Set
-`cli_auth_credentials_store = "file"` in `CODEX_HOME/config.toml`; see the
-[Codex authentication documentation](https://learn.chatgpt.com/docs/auth).
+`new` creates the account home and invokes native `codex login` there with file
+credential storage. It does not switch the default account or restart servers.
+A failed login returns the native exit status and leaves the directory for a
+retry with `new` (if no credential file exists) or `codex login -auth <account>`.
+An existing credential file is never overwritten by `new`.
+
+`set` requires an existing ordinary account credential file and switches only
+the default authorization entry directly to that file. An unmanaged default
+file or link is refused without overwriting it or creating another credential
+copy; arrange it inside an account directory first. Switching the default
+account or deleting its credentials stops matching `codex app-server` processes
+owned by the current user; a Codex client starts a new one when needed. Restart
+a separately launched app-server yourself. Set
+`cli_auth_credentials_store = "file"` in the original `CODEX_HOME/config.toml`;
+see the [Codex authentication documentation](https://learn.chatgpt.com/docs/auth).
+
+Only `~/.config/codex/<account>/auth.json` stores account credentials. The
+original `CODEX_HOME/auth.json` is the single default-account selector and links
+directly to the chosen account's file. There are no flat `<account>.auth.json`
+files, compatibility auth links, automatic legacy imports, or credential copies
+outside account homes. Existing installations must complete their one-time
+layout migration before using these commands. Account homes must contain an
+ordinary `auth.json`, not an auth symlink. Credential locking (`auth.lock`)
+stays account-local.
 
 To use multiple accounts concurrently, run `mycodex codex -auth marlinl` in one
-terminal tab and `mycodex codex -auth aab` in another. An existing ordinary file at
-`~/.config/codex/<account>.auth.json` is required. The wrapper consumes exactly one
-`-auth <account>` before `--`, anywhere among the Codex arguments, and forwards the
-remaining arguments unchanged. Use `-p <name>` or `--profile <name>` for Codex's own config
-profile. For example:
+terminal and `mycodex codex -auth aab` in another. The wrapper consumes exactly
+one `-auth <account>` before `--`, anywhere among the Codex arguments, and
+forwards the remaining arguments unchanged. Native profiles use `-p` or
+`--profile`; arguments after `--` are passed verbatim. For example:
 
 ```zsh
 mycodex codex resume <id> -auth marlinl
@@ -125,35 +157,33 @@ mycodex codex -auth marlinl --profile work
 mycodex codex -auth marlinl -- "A prompt containing -auth literally"
 ```
 
-The native CLI runs with `--no-daemon` and file-based credentials, using the real
-directory `~/.config/codex/<account>/` as its `CODEX_HOME`. Its `auth.json` links to
-the selected account file, including native credential refresh writes. Other
-options and commands follow native Codex behavior; `agents` and `--remote` are
-incompatible with `--no-daemon`. Explicitly invoking `app-server` still starts
-the native server command requested by the user.
+The native CLI runs with `--no-daemon` and file credentials, using the real
+`~/.config/codex/<account>/` directory as its `CODEX_HOME`. Login, logout, and
+credential refresh operate directly on that account's ordinary `auth.json`.
+`agents` and `--remote` are incompatible with `--no-daemon`; explicitly invoking
+`app-server` still starts the requested native server.
 
-Configuration, `.env`, AGENTS instructions, profiles, plugins, skills, sessions,
-archived sessions, history, and other existing data entries link back to the
-original Codex home (`CODEX_HOME` before invocation, or `~/.codex`). Shared data
-directories are created if missing. Codex reads `.env` itself; the plugin never
-sources it. The current working directory and other environment values are
-inherited; `OPENAI_API_KEY`, `CODEX_API_KEY`, and `CODEX_ACCESS_TOKEN` are cleared
-for this invocation so they cannot override the selected account. The original
-`auth.json` is not switched or rewritten. Paths displayed by `/status` can use
-the account directory even when they resolve to the same shared files.
+Configuration, `.env`, instructions, profiles, plugins, skills, sessions,
+archived sessions, history, and other shared data link to the original Codex
+home (`CODEX_HOME` before invocation, or `~/.codex`). Shared directories are
+created if missing. The plugin never sources `.env`. Cwd and ordinary environment
+values are inherited; `OPENAI_API_KEY`, `CODEX_API_KEY`, and `CODEX_ACCESS_TOKEN`
+are cleared for the child. Launching an account never switches the default auth.
+SQLite uses inherited `CODEX_SQLITE_HOME`, or the original home as fallback;
+native `sqlite_home` takes precedence. Individual database/sidecar files are
+never linked. Daemon, IPC, temporary, and process-manager state stay account-local.
+Conflicting shared entries stop the operation without being overwritten.
 
-SQLite databases and their sidecars are not individually linked. The child
-inherits `CODEX_SQLITE_HOME`, or defaults it to the original Codex home; native
-`sqlite_home` configuration still takes precedence. App-server runtime state,
-IPC, temporary files, and process-manager state remain account-local. Existing
-shared entries are checked at every launch; a conflicting ordinary file or
-unexpected link stops the launch without overwriting it. Newly introduced Codex
-storage paths may require updating this layout, and a native command that
-replaces a file symlink rather than following it will be reported as a conflict
-on the next launch.
+Exit sessions using an account before deleting its credentials. Deletion removes
+the default link only if it resolves to that account. The account directory and
+records are retained. A native client that replaces the original home's default
+auth symlink can detach that client from the selected account; `set` refuses
+that unmanaged file until it is arranged inside an account home. Concurrent native credential refresh remains native Codex
+behavior.
 
-Exit that account's CLI sessions before deleting its account file. Deleting an
-account leaves its home directory and session records in place.
+Run the isolated account lifecycle checks with
+`python3 zsh-plugin/tests/test_mycodex.py`. They use temporary homes and a fake
+Codex executable; they do not sign in or stop real processes.
 
 ## Workflow
 
