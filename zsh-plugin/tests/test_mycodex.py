@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Isolated lifecycle tests; never use real credentials or Codex processes."""
+import base64
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -309,6 +311,155 @@ class MycodexLifecycle(unittest.TestCase):
         self.run_cli('set', 'bob', code=1)
         self.assertEqual((self.shared / 'auth.json').readlink(), self.credential('alice'))
         self.assertEqual(self.restarts.read_text(), 'restart\n')
+
+    def write_chatgpt_auth(self, path, user_id, account_id, include_tokens_account_id=True):
+        def b64url(obj):
+            raw = json.dumps(obj, separators=(',', ':')).encode()
+            return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+        header = b64url({'alg': 'RS256', 'typ': 'JWT'})
+        payload = b64url({
+            'https://api.openai.com/auth': {
+                'chatgpt_user_id': user_id,
+                'chatgpt_account_id': account_id,
+            }
+        })
+        tokens = {
+            'id_token': f'{header}.{payload}.fixture-signature',
+            'access_token': 'fixture-access-secret',
+            'refresh_token': 'fixture-refresh-secret',
+        }
+        if include_tokens_account_id:
+            tokens['account_id'] = account_id
+        path.write_text(json.dumps({'auth_mode': 'chatgpt', 'tokens': tokens}))
+        path.chmod(0o600)
+
+    def create_state_db(self, path, rows):
+        con = sqlite3.connect(path)
+        con.execute('PRAGMA journal_mode=WAL')
+        con.execute(
+            'CREATE TABLE threads (id TEXT PRIMARY KEY, creator_user_id TEXT, creator_account_id TEXT)'
+        )
+        con.executemany(
+            'INSERT INTO threads (id, creator_user_id, creator_account_id) VALUES (?, ?, ?)',
+            rows,
+        )
+        con.commit()
+        con.close()
+
+    def read_state_rows(self, path):
+        con = sqlite3.connect(path)
+        rows = con.execute(
+            'SELECT id, creator_user_id, creator_account_id FROM threads ORDER BY id'
+        ).fetchall()
+        con.close()
+        return rows
+
+    def test_claim_merges_non_null_threads_preserves_null_and_creates_backup(self):
+        self.run_cli('new', 'alice')
+        self.write_chatgpt_auth(
+            self.credential('alice'),
+            'user-cur123',
+            '11111111-2222-3333-4444-555555555555',
+        )
+        self.run_cli('set', 'alice')
+        self.restarts.unlink()
+        db = self.shared / 'state_5.sqlite'
+        initial_rows = [
+            ('t1', 'user-old999', '99999999-8888-7777-6666-555555555555'),
+            ('t2', 'user-old999', '99999999-8888-7777-6666-555555555555'),
+            ('t3', 'user-cur123', '11111111-2222-3333-4444-555555555555'),
+            ('t4', None, None),
+            ('t5', 'user-partial', None),
+        ]
+        self.create_state_db(db, initial_rows)
+
+        result = self.run_cli('claim')
+        self.assertIn('已将 3 条历史会话归属合并到当前默认账户', result.stdout)
+        self.assertIn(str(self.credential('alice')), result.stdout)
+        self.assertNotIn('fixture-access-secret', result.stdout + result.stderr)
+        self.assertNotIn('fixture-refresh-secret', result.stdout + result.stderr)
+        self.assertNotIn('fixture-signature', result.stdout + result.stderr)
+        self.assertEqual(self.restarts.read_text(), 'restart\n')
+
+        self.assertEqual(
+            self.read_state_rows(db),
+            [
+                ('t1', 'user-cur123', '11111111-2222-3333-4444-555555555555'),
+                ('t2', 'user-cur123', '11111111-2222-3333-4444-555555555555'),
+                ('t3', 'user-cur123', '11111111-2222-3333-4444-555555555555'),
+                ('t4', None, None),
+                ('t5', 'user-cur123', '11111111-2222-3333-4444-555555555555'),
+            ],
+        )
+
+        backups = list(self.shared.glob('state_5.sqlite-backup.*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.read_state_rows(backups[0]), initial_rows)
+
+        # Second claim is an idempotent no-op without another backup or restart.
+        second = self.run_cli('claim')
+        self.assertIn('没有需要合并', second.stdout)
+        self.assertEqual(len(list(self.shared.glob('state_5.sqlite-backup.*'))), 1)
+        self.assertEqual(self.restarts.read_text(), 'restart\n')
+
+        # Backup files match *.sqlite-* and are not linked into account homes.
+        self.run_cli('codex', '-auth', 'alice')
+        self.assertFalse((self.credential('alice').parent / backups[0].name).exists())
+
+    def test_claim_respects_codex_sqlite_home_and_jwt_account_id_fallback(self):
+        self.write_chatgpt_auth(
+            self.shared / 'auth.json',
+            'user-jwt-only',
+            'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            include_tokens_account_id=False,
+        )
+        sqlite_dir = self.root / 'sqlite dir'
+        sqlite_dir.mkdir()
+        db = sqlite_dir / 'state_5.sqlite'
+        self.create_state_db(db, [('t1', 'user-other', '00000000-0000-0000-0000-000000000000')])
+
+        self.run_cli('claim', env={'CODEX_SQLITE_HOME': str(sqlite_dir)})
+        self.assertEqual(
+            self.read_state_rows(db),
+            [('t1', 'user-jwt-only', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')],
+        )
+        self.assertEqual(len(list(sqlite_dir.glob('state_5.sqlite-backup.*'))), 1)
+
+    def test_claim_rejects_invalid_args_missing_db_and_non_chatgpt_auth(self):
+        self.run_cli('claim', 'extra', code=2)
+
+        # Missing default auth.json
+        self.run_cli('claim', code=1)
+
+        # API-key auth without id_token leaves DB untouched
+        (self.shared / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'sk-fixture'}))
+        db = self.shared / 'state_5.sqlite'
+        rows = [('t1', 'user-old', 'acct-old')]
+        self.create_state_db(db, rows)
+        self.run_cli('claim', code=1)
+        self.assertEqual(self.read_state_rows(db), rows)
+        self.assertEqual(list(self.shared.glob('state_5.sqlite-backup.*')), [])
+        self.assertFalse(self.restarts.exists())
+
+        # Valid ChatGPT auth but missing state_5.sqlite
+        self.write_chatgpt_auth(
+            self.shared / 'auth.json',
+            'user-cur',
+            '11111111-2222-3333-4444-555555555555',
+        )
+        db.unlink()
+        self.run_cli('claim', code=1)
+
+        # Schema missing creator columns
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE threads (id TEXT PRIMARY KEY)')
+        con.commit()
+        con.close()
+        self.run_cli('claim', code=1)
+        self.assertEqual(list(self.shared.glob('state_5.sqlite-backup.*')), [])
+        self.assertFalse(self.restarts.exists())
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

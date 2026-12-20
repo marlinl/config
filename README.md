@@ -108,6 +108,7 @@ mycodex new aab             # Create an account home and run native Codex login
 mycodex codex -auth aab     # Run this account without changing the default
 mycodex codex login -auth aab # Log in again, including after logout or failed login
 mycodex set aab             # Select this account for the original Codex home
+mycodex claim               # Reassign non-NULL history in state_5.sqlite to the current default account
 mycodex delete aab          # Delete its credentials; keep its directory and records
 mycodex --help
 ```
@@ -134,6 +135,15 @@ owned by the current user; a Codex client starts a new one when needed. Restart
 a separately launched app-server yourself. Set
 `cli_auth_credentials_store = "file"` in the original `CODEX_HOME/config.toml`;
 see the [Codex authentication documentation](https://learn.chatgpt.com/docs/auth).
+
+`claim` reads only the ChatGPT user/account identifiers from the current default
+`CODEX_HOME/auth.json` (without logging tokens or passing secrets in `argv`),
+stops matching `codex app-server` processes, writes an atomic `0600` backup
+(`state_5.sqlite-backup.<timestamp>.<pid>`), and updates non-NULL
+`creator_user_id` / `creator_account_id` rows in `state_5.sqlite` (under
+`CODEX_SQLITE_HOME` or `CODEX_HOME`) to match the current default account while
+preserving legacy `NULL` threads and rollout `.jsonl` files unchanged. It
+requires `sqlite3` and `base64`, and is a no-op when no rows need updating.
 
 Only `~/.config/codex/<account>/auth.json` stores account credentials. The
 original `CODEX_HOME/auth.json` is the single default-account selector and links
